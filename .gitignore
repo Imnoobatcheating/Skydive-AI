@@ -1,0 +1,75 @@
+# Secrets & environment variables
+.env
+.env.*
+!.env.example
+*.key
+*.pfx
+*.p12
+*.jks
+*.keystore
+privkey.pem
+*-key.pem
+private*.pem
+*credentials*.json
+*secret*.json
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Backend build outputs (PyInstaller)
+backend/build/
+backend/dist/
+
+# Backend runtime data, SQLite databases, browser profiles & logs
+backend/data/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+logs/
+
+# Frontend dependencies, build outputs & caches
+frontend/node_modules/
+frontend/dist/
+frontend/dist-electron/
+.vite/
+.cache/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Electron / release artifacts (upload installer, blockmap & latest.yml as GitHub Release assets instead)
+release/
+*.exe
+*.blockmap
+release/latest.yml
+release/builder-debug.yml
+
+# Temporary files & OS metadata
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# Editor / IDE local settings
+.vscode/
+.idea/
