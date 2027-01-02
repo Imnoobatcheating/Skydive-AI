@@ -227,6 +227,7 @@ export interface UpdateStatus {
     | "deferred"
     | "installing"
     | "error";
+  provider?: "github" | "generic" | "disabled" | "invalid";
   currentVersion: string;
   availableVersion: string | null;
   progressPercent: number;

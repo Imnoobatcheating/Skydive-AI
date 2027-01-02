@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Any, Callable
-from .controller import DesktopController, normalize_allowed_app, validate_safe_url
+from .app_discovery import get_app_registry
+from .controller import DesktopController, validate_safe_url
 from .schemas import ActionType, AgentAction
 from .vision import VisionEngine
 
@@ -8,9 +9,15 @@ from .vision import VisionEngine
 class ActionRegistry:
     """Strict allowlisted registry mapping ActionType to safe controller methods."""
 
-    def __init__(self, controller: DesktopController, vision: VisionEngine) -> None:
+    def __init__(
+        self,
+        controller: DesktopController,
+        vision: VisionEngine,
+        interaction_router: Any = None,
+    ) -> None:
         self.controller = controller
         self.vision = vision
+        self.interaction_router = interaction_router
         self._handlers: dict[ActionType, Callable[[dict[str, Any]], dict[str, Any]]] = {
             ActionType.OPEN_APP: lambda p: self.controller.open_app(p["app"]),
             ActionType.OPEN_URL: lambda p: self.controller.open_url(p["url"]),
@@ -130,13 +137,10 @@ class ActionRegistry:
                 raw_app = p.get("name", p.get("application"))
             if not isinstance(raw_app, str) or not raw_app.strip():
                 return False, "Missing or empty required parameter 'app' for action_type 'open_app'."
-            canonical = normalize_allowed_app(raw_app)
-            if not canonical:
-                return (
-                    False,
-                    f"Unsupported application '{raw_app}' for action_type 'open_app' (allowed: calc, calculator, chrome, mspaint, notepad, paint).",
-                )
-            p["app"] = canonical
+            res = get_app_registry().resolve(raw_app)
+            if not res.ok or res.app is None:
+                return False, res.error or f"Unsupported application '{raw_app}' for action_type 'open_app'."
+            p["app"] = res.app.app_id
             return True, ""
 
         if at == ActionType.OPEN_URL:
@@ -213,3 +217,40 @@ class ActionRegistry:
             return {"ok": False, "stage": "validation", "action_type": action.action_type.value, "error": f"Missing required parameter: {exc}"}
         except Exception as exc:
             return {"ok": False, "stage": "execution", "action_type": action.action_type.value, "error": str(exc)}
+
+    async def execute_routed(
+        self,
+        action: AgentAction,
+        settings: Any = None,
+        *,
+        task_id: str = "",
+        observation: Any = None,
+        expected_hwnd: int = 0,
+        allow_vision_fallback: bool = False,
+        check_live_hwnd: bool = True,
+    ) -> dict[str, Any]:
+        """Execute an action through AdaptiveInteractionRouter when attached, falling back to sync execute() otherwise."""
+        if self.interaction_router is None:
+            return self.execute(action)
+        from .interaction_contracts import InteractionRequest
+        from .schemas import AppSettings
+
+        req = InteractionRequest(
+            task_id=task_id,
+            action=action,
+            settings=settings or AppSettings(),
+            observation=observation,
+            expected_hwnd=expected_hwnd,
+            allow_vision_fallback=allow_vision_fallback,
+        )
+        res = await self.interaction_router.route_and_execute(req, check_live_hwnd=check_live_hwnd)
+        return {
+            "ok": res.ok,
+            "status": res.status,
+            "backend_used": res.backend_used.value if res.backend_used else None,
+            "fallback_chain": [b.value for b in res.fallback_chain],
+            "requires_approval": res.requires_approval,
+            "risk_level": res.risk_level.value if res.risk_level else None,
+            "error": res.error,
+            **res.data,
+        }

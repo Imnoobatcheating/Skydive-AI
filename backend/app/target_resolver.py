@@ -1,7 +1,8 @@
 from __future__ import annotations
 import re
 from typing import Optional
-from .controller import normalize_allowed_app, validate_safe_url
+from .app_discovery import get_app_registry
+from .controller import validate_safe_url
 from .schemas import ResolvedTarget, TargetCategory
 
 # General website directory (never treated as desktop apps for open_app)
@@ -184,7 +185,52 @@ class TargetResolver:
                     reason=f"Classified bare domain '{dom}' as website ({clean}).",
                 )
 
-        # 7. Allowlisted Desktop Applications
+        # 7. Installed / Discovered Desktop Applications (dynamic Windows discovery + built-in legacy aliases)
+        registry = get_app_registry()
+        open_app_m = re.match(r"^(?:please\s+)?(?:open|launch|start|mở)\s+(?:app\s+|ứng\s+dụng\s+)?(.+?)[.!?]*$", raw, re.IGNORECASE)
+        is_single_open = bool(
+            open_app_m
+            and not re.search(
+                r'\b(and|then|và|rồi|sau đó|window|cửa sổ|file|tệp|folder|thư mục)\b|["\']',
+                open_app_m.group(1),
+                re.IGNORECASE,
+            )
+        )
+        candidate_query = open_app_m.group(1).strip() if is_single_open and open_app_m else raw
+
+        # First try resolving the extracted/raw candidate directly against discovered apps
+        res = registry.resolve(candidate_query, allow_refresh=False)
+        if res.ok and res.app is not None:
+            return ResolvedTarget(
+                raw_target=candidate_query,
+                category=TargetCategory.DESKTOP_APP,
+                canonical_name=res.app.app_id,
+                supported=True,
+                confidence=0.97,
+                reason=f"Classified '{candidate_query}' as installed desktop application '{res.app.display_name}' ({res.app.app_id}).",
+            )
+        if res.status == "ambiguous":
+            return ResolvedTarget(
+                raw_target=candidate_query,
+                category=TargetCategory.DESKTOP_APP,
+                canonical_name=candidate_query,
+                supported=False,
+                confidence=0.85,
+                requires_clarification=True,
+                reason=res.error,
+            )
+        if res.status == "blocked" and is_single_open:
+            return ResolvedTarget(
+                raw_target=candidate_query,
+                category=TargetCategory.DESKTOP_APP,
+                canonical_name=candidate_query,
+                supported=False,
+                confidence=0.95,
+                requires_clarification=False,
+                reason=res.error,
+            )
+
+        # Also check known app aliases mentioned inside longer multi-step sentences
         for alias, canon in (
             ("google chrome", "chrome"),
             ("chrome.exe", "chrome"),
@@ -199,19 +245,32 @@ class TargetResolver:
             ("paint", "mspaint"),
         ):
             if re.search(rf"\b{re.escape(alias)}\b", low):
-                canonical = normalize_allowed_app(canon) or canon
+                resolved_alias = registry.resolve(canon, allow_refresh=False)
+                canonical = resolved_alias.app.app_id if resolved_alias.ok and resolved_alias.app else canon
                 return ResolvedTarget(
                     raw_target=alias,
                     category=TargetCategory.DESKTOP_APP,
                     canonical_name=canonical,
                     supported=True,
                     confidence=0.97,
-                    reason=f"Classified '{alias}' as supported allowlisted desktop application '{canonical}'.",
+                    reason=f"Classified '{alias}' as installed desktop application '{canonical}'.",
                 )
 
-        # 8. Known unsupported desktop applications (report honestly instead of assuming installed/supported!)
+        # 8. Uninstalled / unknown desktop applications (check discovery first; only report unsupported if NOT installed!)
         for bad_app, display in UNSUPPORTED_DESKTOP_APPS.items():
             if re.search(rf"\b{re.escape(bad_app)}\b", low):
+                dyn = registry.resolve(display, allow_refresh=False)
+                if not dyn.ok:
+                    dyn = registry.resolve(bad_app, allow_refresh=False)
+                if dyn.ok and dyn.app is not None:
+                    return ResolvedTarget(
+                        raw_target=bad_app,
+                        category=TargetCategory.DESKTOP_APP,
+                        canonical_name=dyn.app.app_id,
+                        supported=True,
+                        confidence=0.96,
+                        reason=f"Classified '{display}' as installed desktop application '{dyn.app.display_name}' ({dyn.app.app_id}).",
+                    )
                 return ResolvedTarget(
                     raw_target=bad_app,
                     category=TargetCategory.DESKTOP_APP,
@@ -219,8 +278,41 @@ class TargetResolver:
                     supported=False,
                     confidence=0.92,
                     requires_clarification=False,
-                    reason=f"'{display}' is a desktop application outside Skydive's safe allowlist (allowed: chrome, notepad, calc, mspaint).",
+                    reason=f"Application '{display}' was not found or is not installed on this system.",
                 )
+
+        # Explicit "Open <UnknownApp>" / "Mở <UnknownApp>" when not a URL/website/file/folder
+        if is_single_open:
+            # Retry with refresh once in case app was just installed
+            res_fresh = registry.resolve(candidate_query, allow_refresh=True)
+            if res_fresh.ok and res_fresh.app is not None:
+                return ResolvedTarget(
+                    raw_target=candidate_query,
+                    category=TargetCategory.DESKTOP_APP,
+                    canonical_name=res_fresh.app.app_id,
+                    supported=True,
+                    confidence=0.97,
+                    reason=f"Classified '{candidate_query}' as installed desktop application '{res_fresh.app.display_name}' ({res_fresh.app.app_id}).",
+                )
+            if res_fresh.status == "ambiguous":
+                return ResolvedTarget(
+                    raw_target=candidate_query,
+                    category=TargetCategory.DESKTOP_APP,
+                    canonical_name=candidate_query,
+                    supported=False,
+                    confidence=0.85,
+                    requires_clarification=True,
+                    reason=res_fresh.error,
+                )
+            return ResolvedTarget(
+                raw_target=candidate_query,
+                category=TargetCategory.DESKTOP_APP,
+                canonical_name=candidate_query,
+                supported=False,
+                confidence=0.9,
+                requires_clarification=False,
+                reason=res_fresh.error or f"Application '{candidate_query}' was not found or is not installed on this system.",
+            )
 
         # 9. Application window reference
         if re.search(r"\b(cửa sổ đang làm việc|cửa sổ trước|previous window|working window|active window|switch window)\b", low):

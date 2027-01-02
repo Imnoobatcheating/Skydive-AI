@@ -3,6 +3,7 @@ import re
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Optional
 from .action_registry import ActionRegistry
 from .controller import compare_browser_urls, normalize_url, urls_equivalent
@@ -132,7 +133,7 @@ Return ONLY a valid JSON object matching this exact schema:
 }
 
 Required params by action_type:
-- open_app: {"app": "notepad" | "calc" | "mspaint" | "chrome"}  (NEVER leave "app" empty; NEVER use Start menu clicks to open allowed apps)
+- open_app: {"app": "<installed Windows application name or id, e.g. notepad, calc, chrome, or any discovered installed app>"}  (NEVER leave "app" empty; NEVER pass paths or shell commands like cmd/powershell; NEVER use Start menu clicks to open installed apps)
 - open_url: {"url": "https://example.com"}  (ONLY http or https URLs; NEVER javascript:, file:, or data:)
 - click_element: {"target": "<visible element label e.g. File>", "control_type": "<optional: MenuItem|Button|Edit|TabItem>"}
 - focus_window: {"title": "<window title substring>"}
@@ -319,25 +320,66 @@ class AgentCore:
                     verification_method="process_launch",
                     reason="App launch succeeded (visual check skipped).",
                 )
-            hints = APP_WINDOW_HINTS.get(target, (target,))
-            wins = [w.get("title", "").lower() for w in after_obs.visible_windows]
-            matched = next((w for w in wins if any(h and h in w for h in hints)), None)
+            hints = list(APP_WINDOW_HINTS.get(target, (target,)))
+            expected_exe = str(result.get("exe", "") or "")
+            launched_pid = int(result.get("pid", 0) or 0)
+            try:
+                from .app_discovery import get_app_registry
+
+                resolved_app = get_app_registry().resolve(target, allow_refresh=False)
+                if resolved_app.ok and resolved_app.app is not None:
+                    if not expected_exe and resolved_app.app.launch_kind == "executable":
+                        expected_exe = resolved_app.app.target
+                    dn = resolved_app.app.display_name.lower()
+                    if dn and dn not in hints:
+                        hints.append(dn)
+                    stem = Path(resolved_app.app.target).stem.lower()
+                    if stem and stem not in hints:
+                        hints.append(stem)
+            except Exception:
+                pass
+
+            # Enrich visible windows with process_name/pid when available for single-instance/Electron verification
+            enriched_wins: list[dict[str, Any]] = []
+            for w in after_obs.visible_windows:
+                entry = dict(w) if isinstance(w, dict) else {"title": str(w)}
+                hwnd_val = int(entry.get("hwnd", 0) or 0)
+                if hwnd_val > 0 and not entry.get("process_name"):
+                    try:
+                        import win32process
+                        from .desktop_intelligence import get_process_name
+
+                        _, w_pid = win32process.GetWindowThreadProcessId(hwnd_val)
+                        entry["pid"] = int(w_pid)
+                        entry["process_name"] = get_process_name(int(w_pid))
+                    except Exception:
+                        pass
+                enriched_wins.append(entry)
+
+            from .action_verifier import verify_process_window_match
+
+            matched, info, reason = verify_process_window_match(
+                enriched_wins,
+                expected_exe=expected_exe,
+                launched_pid=launched_pid,
+                title_hints=hints,
+            )
             if matched:
                 return StepVerification(
                     verified=True,
                     confidence=0.95,
                     expected_state=f"Window matching '{target}' visible",
-                    observed_state=f"Visible window '{matched}'",
-                    verification_method="uia_window_check",
-                    reason=f"Verified window matching '{target}' appeared.",
+                    observed_state=f"Visible window '{info.get('title', '')}' (process={info.get('process_name', '')})",
+                    verification_method="process_window_check" if info.get("process_name") else "uia_window_check",
+                    reason=reason,
                 )
             return StepVerification(
                 verified=False,
                 confidence=0.6,
                 expected_state=f"Window matching '{target}' visible",
-                observed_state=f"{len(wins)} windows checked, no match",
-                verification_method="uia_window_check",
-                reason=f"Opened '{target}', but no matching visible window was detected yet.",
+                observed_state=f"{len(enriched_wins)} windows checked, no match",
+                verification_method="process_window_check" if expected_exe else "uia_window_check",
+                reason=reason or f"Opened '{target}', but no matching visible window was detected yet.",
             )
 
         if action.action_type == ActionType.OPEN_URL:

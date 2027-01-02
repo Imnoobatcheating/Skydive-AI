@@ -174,6 +174,7 @@ class UIElement(BaseModel):
     confidence: float = 0.95
     visible: bool = True
     enabled: bool = True
+    is_password: Optional[bool] = None
     x: int = 0
     y: int = 0
     width: int = 0

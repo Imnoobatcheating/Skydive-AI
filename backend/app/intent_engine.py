@@ -11,7 +11,7 @@ _INTENT_LLM_SYSTEM_PROMPT = """You classify user desktop requests into a strict 
 {
   "intent_type": "open_application|search_web|find_content|read_content|navigate|file_operation|desktop_interaction|multi_step_task|unknown",
   "primary_goal": "<concise goal>",
-  "target_application": "<chrome|notepad|calc|mspaint or empty>",
+  "target_application": "<installed app name/id or empty>",
   "target_content": "<query, url, or text if explicitly given, else empty>",
   "requested_operation": "<short verb phrase>",
   "constraints": [],
@@ -64,21 +64,31 @@ def _extract_app(low: str) -> str:
 
 
 def _extract_search_query(text: str, platform: str) -> str:
-    # Remove leading Vietnamese/English informal action verbs & trailing platform/output clauses
+    # Remove leading Vietnamese/English informal action verbs & trailing platform/output/open-video clauses
     q = text.strip()
     q = re.sub(
-        r"^(?:please\s+)?(?:(?:mở|vào|open|go\s+to)\s+\w+\s+(?:và|rồi|để|and|to)?\s*)?"
+        r"^(?:please\s+)?(?:(?:mở|vào|open|go\s+to)\s+\w+\s*,?\s*(?:và|rồi|để|and|to)?\s*)?"
         r"(?:tìm(?:\s+kiếm)?|xem|mở\s+video(?:\s+đầu\s+tiên)?(?:\s+về)?|play(?:\s+a)?|watch(?:\s+a)?|search(?:\s+for)?|find(?:\s+a)?|look\s+up)\s+",
         "",
         q,
         flags=re.IGNORECASE,
     )
-    q = re.sub(r"\b(?:rồi|và|and|then)\s+(?:ghi(?:\s+lại)?|nhập|write|type|put|save)\b.*$", "", q, flags=re.IGNORECASE)
+    q = re.sub(r",?\s*\b(?:rồi|và|and|then)\s+(?:ghi(?:\s+lại)?|nhập|write|type|put|save)\b.*$", "", q, flags=re.IGNORECASE)
+    q = re.sub(
+        r",?\s*\b(?:rồi|và|and|then)\s+(?:open|play|watch|mở|xem)\s+(?:the\s+)?(?:(?:first|best|top|most\s+relevant)\s+)?(?:video|clip|result)\b.*$",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
     if platform:
         q = re.sub(rf"\b(?:trên|on|in|at|from)\s+{re.escape(platform)}\b", "", q, flags=re.IGNORECASE)
         q = re.sub(rf"\b{re.escape(platform)}\b", "", q, flags=re.IGNORECASE)
-    q = re.sub(r"^(?:một|1|a|an|some|the\s+first|first)\s+(?:video|clip)?\s*(?:về|about)?\s*", "", q, flags=re.IGNORECASE)
-    q = re.sub(r"\b(?:video|hay|good|best)\s*$", "", q, flags=re.IGNORECASE)
+    tut_m = re.match(r"^(?:a|an|some|the)?\s*tutorial\s+(?:about|on|for)\s+(.+)$", q.strip(" .,:-"), flags=re.IGNORECASE)
+    if tut_m:
+        q = f"{tut_m.group(1).strip(' .,:-')} tutorial"
+    else:
+        q = re.sub(r"^(?:một|1|a|an|some|the\s+first|first)\s+(?:video|clip)?\s*(?:về|about)?\s*", "", q, flags=re.IGNORECASE)
+        q = re.sub(r"\b(?:video|hay|good|best)\s*$", "", q, flags=re.IGNORECASE)
     return " ".join(q.strip(" .,:-").split())
 
 
@@ -168,7 +178,10 @@ class IntentEngine:
         # 3. Search / Find / Watch / Play content on web or video platform (EN + VI + mixed informal)
         has_search_verb = bool(re.search(r"\b(search|find|look up|tìm|tìm kiếm)\b", low))
         wants_open_video = bool(
-            re.search(r"\b(play|watch|xem|mở\s+video(?:\s+đầu\s+tiên)?|open\s+(?:the\s+)?(?:first\s+)?video)\b", low)
+            re.search(
+                r"\b(play|watch|xem|mở\s+video(?:\s+đầu\s+tiên)?|open\s+(?:the\s+)?(?:(?:first|best|top|most\s+relevant)\s+)?video)\b",
+                low,
+            )
         )
         has_content_noun = bool(re.search(r"\b(video|tutorial|hướng dẫn|article|song|music|nhạc|bài viết|docs|documentation|clip)\b", low))
         wants_notepad_chain = "notepad" in low and bool(re.search(r"\b(ghi(?:\s+lại)?|nhập|write|type|put|save)\b", low))
@@ -260,7 +273,7 @@ class IntentEngine:
                 reasoning_summary=f"Resolved website/URL target '{dest_url}' for Chrome browser navigation (not open_app).",
             )
 
-        # 6. Open desktop application (allowlisted OR honestly flagged unsupported)
+        # 6. Open desktop application (dynamically discovered OR honestly flagged unsupported/ambiguous)
         if re.search(r"^(?:please\s+)?(?:open|launch|start|mở)\s+", low) and (app or resolved.category == TargetCategory.DESKTOP_APP):
             if resolved.category == TargetCategory.DESKTOP_APP and not resolved.supported:
                 return ParsedIntent(
@@ -270,8 +283,9 @@ class IntentEngine:
                     resolved_target=resolved,
                     requested_operation="open_app",
                     risk_level=RiskLevel.LOW,
-                    confidence=0.92,
-                    requires_clarification=False,
+                    confidence=0.92 if not resolved.requires_clarification else 0.7,
+                    requires_clarification=resolved.requires_clarification,
+                    clarification_question=resolved.reason if resolved.requires_clarification else "",
                     reasoning_summary=resolved.reason,
                 )
             canonical = normalize_allowed_app(app) or app
@@ -284,7 +298,7 @@ class IntentEngine:
                 risk_level=RiskLevel.LOW,
                 confidence=0.96,
                 requires_clarification=False,
-                reasoning_summary=f"Explicit request to open allowlisted application '{canonical}'.",
+                reasoning_summary=f"Explicit request to open installed application '{canonical}'.",
             )
 
         # 7. Direct desktop interaction (click, type, scroll, hotkey)

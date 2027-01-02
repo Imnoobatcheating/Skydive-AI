@@ -13,7 +13,6 @@ const frontendRoot = path.resolve(__dirname, "..");
 const distElectronDir = path.join(frontendRoot, "dist-electron");
 const backendExePath = path.resolve(frontendRoot, "..", "backend", "dist", "skydive-backend", "skydive-backend.exe");
 
-// Local isolated HTTP update feed server for real metadata + artifact + SHA512 testing
 function startLocalFeedServer(handler) {
   return new Promise((resolve) => {
     const server = http.createServer(handler);
@@ -24,7 +23,6 @@ function startLocalFeedServer(handler) {
   });
 }
 
-// Parse simple latest.yml fields (version, url, sha512)
 function parseSimpleLatestYml(text) {
   const versionMatch = text.match(/^version:\s*(.+)$/m);
   const urlMatch = text.match(/url:\s*(.+)$/m);
@@ -35,23 +33,52 @@ function parseSimpleLatestYml(text) {
   };
 }
 
-// Build a controlled electron + electron-updater shim that actually fetches from our local test feed
 function createUpdateHarness() {
   const fakeAutoUpdater = new EventEmitter();
-  fakeAutoUpdater.autoDownload = false;
-  fakeAutoUpdater.autoInstallOnAppQuit = false;
-  fakeAutoUpdater.allowDowngrade = false;
-  fakeAutoUpdater.allowPrerelease = false;
+  fakeAutoUpdater.autoDownload = true;
+  fakeAutoUpdater.autoInstallOnAppQuit = true;
+  fakeAutoUpdater.allowDowngrade = true;
+  fakeAutoUpdater.allowPrerelease = true;
   fakeAutoUpdater._feedUrl = "";
   fakeAutoUpdater._lastInfo = null;
-  fakeAutoUpdater.quitAndInstallCalled = false;
+  fakeAutoUpdater.setFeedURLCalls = [];
+  fakeAutoUpdater.checkCalls = 0;
+  fakeAutoUpdater.downloadCalls = 0;
+  fakeAutoUpdater.quitAndInstallCalls = 0;
+  fakeAutoUpdater.callOrder = [];
+  fakeAutoUpdater.customCheckHandler = null;
+  fakeAutoUpdater.customDownloadHandler = null;
+
+  fakeAutoUpdater.resetMetrics = () => {
+    fakeAutoUpdater.removeAllListeners();
+    fakeAutoUpdater._feedUrl = "";
+    fakeAutoUpdater._lastInfo = null;
+    fakeAutoUpdater.setFeedURLCalls = [];
+    fakeAutoUpdater.checkCalls = 0;
+    fakeAutoUpdater.downloadCalls = 0;
+    fakeAutoUpdater.quitAndInstallCalls = 0;
+    fakeAutoUpdater.callOrder = [];
+    fakeAutoUpdater.customCheckHandler = null;
+    fakeAutoUpdater.customDownloadHandler = null;
+  };
 
   fakeAutoUpdater.setFeedURL = (opts) => {
+    fakeAutoUpdater.setFeedURLCalls.push(opts);
     fakeAutoUpdater._feedUrl = typeof opts === "string" ? opts : opts.url;
   };
 
   fakeAutoUpdater.checkForUpdates = async () => {
+    fakeAutoUpdater.checkCalls += 1;
+    if (fakeAutoUpdater.customCheckHandler) {
+      return fakeAutoUpdater.customCheckHandler();
+    }
     fakeAutoUpdater.emit("checking-for-update");
+    if (!fakeAutoUpdater._feedUrl) {
+      // Simulated packaged GitHub provider check (no setFeedURL override)
+      const info = { version: "1.0.0", files: [] };
+      fakeAutoUpdater.emit("update-not-available", info);
+      return { updateInfo: info };
+    }
     const res = await fetch(`${fakeAutoUpdater._feedUrl}/latest.yml`);
     if (!res.ok) {
       const err = new Error(`Feed HTTP ${res.status}`);
@@ -70,6 +97,10 @@ function createUpdateHarness() {
   };
 
   fakeAutoUpdater.downloadUpdate = async () => {
+    fakeAutoUpdater.downloadCalls += 1;
+    if (fakeAutoUpdater.customDownloadHandler) {
+      return fakeAutoUpdater.customDownloadHandler();
+    }
     const info = fakeAutoUpdater._lastInfo;
     if (!info || !info.files?.[0]?.url) {
       const err = new Error("No update file URL available");
@@ -97,7 +128,8 @@ function createUpdateHarness() {
   };
 
   fakeAutoUpdater.quitAndInstall = () => {
-    fakeAutoUpdater.quitAndInstallCalled = true;
+    fakeAutoUpdater.quitAndInstallCalls += 1;
+    fakeAutoUpdater.callOrder.push("quitAndInstall");
   };
 
   const origLoad = Module._load;
@@ -122,7 +154,13 @@ function createUpdateHarness() {
 
 async function runTests() {
   const { fakeAutoUpdater, updaterMod, backendMgrMod } = createUpdateHarness();
-  const { UpdateController, validateUpdateFeedUrl, validateUpdateMetadata } = updaterMod;
+  const {
+    UpdateController,
+    compareSemver,
+    resolveUpdateProviderConfig,
+    validateUpdateFeedUrl,
+    validateUpdateMetadata,
+  } = updaterMod;
   const { BackendManager } = backendMgrMod;
 
   let passed = 0;
@@ -132,28 +170,137 @@ async function runTests() {
     console.log(`PASS [${passed}]: ${name}`);
   }
 
-  // 1. Feed URL security validation
-  await test("Feed URL validation enforces HTTPS and blocks untrusted schemes", async () => {
-    assert.equal(validateUpdateFeedUrl("https://updates.example.com/win").valid, true);
-    assert.equal(validateUpdateFeedUrl("http://updates.example.com/win").valid, false);
-    assert.equal(validateUpdateFeedUrl("file:///C:/temp/update").valid, false);
-    assert.equal(validateUpdateFeedUrl("javascript:alert(1)").valid, false);
-    assert.equal(validateUpdateFeedUrl("http://127.0.0.1:9999", false).valid, false);
-    assert.equal(validateUpdateFeedUrl("http://127.0.0.1:9999", true).valid, true);
+  // 1. Provider selection: GitHub default for packaged builds
+  await test("Provider selection: packaged build without custom URL selects GitHub and never calls setFeedURL", async () => {
+    fakeAutoUpdater.resetMetrics();
+    const resolved = resolveUpdateProviderConfig({ isPackaged: true, feedUrl: "", allowLocalTestFeed: false });
+    assert.equal(resolved.provider, "github");
+    assert.equal(resolved.canCheck, true);
+
+    const ctrl = new UpdateController({
+      currentVersion: "1.0.0",
+      isPackaged: true,
+      feedUrl: "",
+      isAgentBusy: async () => false,
+      beforeInstall: async () => {},
+    });
+    ctrl.init();
+    assert.equal(ctrl.getProviderConfig().provider, "github");
+    assert.equal(fakeAutoUpdater.setFeedURLCalls.length, 0);
+    assert.equal(fakeAutoUpdater.allowDowngrade, false);
+    assert.equal(fakeAutoUpdater.allowPrerelease, false);
+
+    // Multiple periodic checks must never call setFeedURL or overwrite GitHub provider
+    process.env.SKYDIVE_UPDATE_URL = "https://should-not-overwrite.example/win";
+    try {
+      const st1 = await ctrl.checkForUpdates();
+      const st2 = await ctrl.checkForUpdates();
+      assert.equal(st1.provider, "github");
+      assert.equal(st2.provider, "github");
+      assert.equal(fakeAutoUpdater.setFeedURLCalls.length, 0);
+      assert.equal(fakeAutoUpdater.checkCalls, 2);
+    } finally {
+      delete process.env.SKYDIVE_UPDATE_URL;
+      ctrl.dispose();
+    }
   });
 
-  // 2. Metadata validation
-  await test("Metadata validation rejects missing SHA512, bad version, and downgrades", async () => {
+  // 2. Provider selection: Generic custom HTTPS URL override initialized once
+  await test("Provider selection: valid custom HTTPS URL selects Generic and initializes exactly once", async () => {
+    fakeAutoUpdater.resetMetrics();
+    const ctrl = new UpdateController({
+      currentVersion: "1.0.0",
+      isPackaged: true,
+      feedUrl: "https://updates.example.com/win/",
+      isAgentBusy: async () => false,
+      beforeInstall: async () => {},
+    });
+    ctrl.init();
+    ctrl.init(); // Repeated init must be a no-op
+    assert.equal(ctrl.getProviderConfig().provider, "generic");
+    assert.equal(ctrl.getProviderConfig().feedUrl, "https://updates.example.com/win");
+    assert.equal(fakeAutoUpdater.setFeedURLCalls.length, 1);
+    assert.deepEqual(fakeAutoUpdater.setFeedURLCalls[0], {
+      provider: "generic",
+      url: "https://updates.example.com/win",
+    });
+    ctrl.dispose();
+  });
+
+  // 3. Provider selection: invalid custom URL fails safely and NEVER falls back to GitHub
+  await test("Provider selection: invalid custom URL fails safely and never falls back to GitHub", async () => {
+    fakeAutoUpdater.resetMetrics();
+    for (const badUrl of ["http://updates.example.com/win", "file:///C:/temp", "javascript:alert(1)", "not-a-url"]) {
+      const ctrl = new UpdateController({
+        currentVersion: "1.0.0",
+        isPackaged: true,
+        feedUrl: badUrl,
+        allowLocalTestFeed: false,
+        isAgentBusy: async () => false,
+        beforeInstall: async () => {},
+      });
+      ctrl.init();
+      assert.equal(ctrl.getProviderConfig().provider, "invalid");
+      assert.equal(ctrl.getStatus().phase, "error");
+      const st = await ctrl.checkForUpdates();
+      assert.equal(st.phase, "error");
+      assert.equal(st.provider, "invalid");
+      assert.equal(fakeAutoUpdater.setFeedURLCalls.length, 0);
+      assert.equal(fakeAutoUpdater.checkCalls, 0);
+      ctrl.dispose();
+    }
+  });
+
+  // 4. Local loopback HTTP feed opt-in gating
+  await test("Provider selection: loopback HTTP feed requires explicit SKYDIVE_ALLOW_LOCAL_TEST_UPDATE_FEED opt-in", async () => {
+    assert.equal(validateUpdateFeedUrl("http://127.0.0.1:9999", false).valid, false);
+    assert.equal(validateUpdateFeedUrl("http://localhost:9999", false).valid, false);
+    assert.equal(validateUpdateFeedUrl("http://127.0.0.1:9999", true).valid, true);
+    assert.equal(validateUpdateFeedUrl("http://127.0.0.1:9999", true).isLocalTestFeed, true);
+    assert.equal(validateUpdateFeedUrl("http://example.com:9999", true).valid, false);
+  });
+
+  // 5. Development build without local test feed disables production update checks
+  await test("Provider selection: development build without custom feed does not perform production update checks", async () => {
+    fakeAutoUpdater.resetMetrics();
+    const ctrl = new UpdateController({
+      currentVersion: "1.0.0",
+      isPackaged: false,
+      feedUrl: "",
+      isAgentBusy: async () => false,
+      beforeInstall: async () => {},
+    });
+    ctrl.init();
+    assert.equal(ctrl.getProviderConfig().provider, "disabled");
+    const st = await ctrl.checkForUpdates();
+    assert.equal(st.phase, "idle");
+    assert.equal(st.provider, "disabled");
+    assert.equal(fakeAutoUpdater.setFeedURLCalls.length, 0);
+    assert.equal(fakeAutoUpdater.checkCalls, 0);
+    ctrl.dispose();
+  });
+
+  // 6. SemVer 2.0.0 comparison & metadata validation (prerelease, +build, SHA-512, downgrade)
+  await test("SemVer & metadata validation: prerelease/build precedence, missing SHA-512, invalid version, downgrade", async () => {
+    assert.equal(compareSemver("1.0.0+build.1", "1.0.0+build.99"), 0);
+    assert.equal(compareSemver("1.0.0-alpha.1", "1.0.0"), -1);
+    assert.equal(compareSemver("1.0.0-alpha.2", "1.0.0-alpha.10"), -1);
+    assert.equal(compareSemver("1.0.0-alpha.1", "1.0.0-beta.1"), -1);
+    assert.equal(compareSemver("1.0.0-1", "1.0.0-alpha"), -1);
+    assert.equal(compareSemver("1.0.1", "1.0.0"), 1);
+
     const validSha = crypto.createHash("sha512").update("payload").digest("base64");
     assert.equal(validateUpdateMetadata(null, "1.0.0").valid, false);
-    assert.equal(validateUpdateMetadata({ version: "bad", files: [] }, "1.0.0").valid, false);
-    assert.equal(validateUpdateMetadata({ version: "1.1.0", files: [{ url: "a.exe" }] }, "1.0.0").valid, false);
-    assert.equal(validateUpdateMetadata({ version: "0.9.0", files: [{ url: "a.exe", sha512: validSha }] }, "1.0.0").valid, false);
-    assert.equal(validateUpdateMetadata({ version: "1.1.0", files: [{ url: "a.exe", sha512: validSha }] }, "1.0.0").valid, true);
+    assert.equal(validateUpdateMetadata({ version: "not-semver", files: [{ url: "a.exe", sha512: validSha }] }, "1.0.0").valid, false);
+    assert.equal(validateUpdateMetadata({ version: "1.0.1", files: [{ url: "a.exe" }] }, "1.0.0").valid, false);
+    assert.equal(validateUpdateMetadata({ version: "0.9.9", files: [{ url: "a.exe", sha512: validSha }] }, "1.0.0").valid, false);
+    assert.equal(validateUpdateMetadata({ version: "1.0.0-beta.1", files: [{ url: "a.exe", sha512: validSha }] }, "1.0.0", false).valid, false);
+    assert.equal(validateUpdateMetadata({ version: "1.0.1-rc.1", files: [{ url: "a.exe", sha512: validSha }] }, "1.0.0", false).valid, false);
+    assert.equal(validateUpdateMetadata({ version: "1.0.1", files: [{ url: "a.exe", sha512: validSha }] }, "1.0.0", false).valid, true);
   });
 
-  // Prepare real local HTTP update feed server with mutable scenario
-  const artifactBytes = Buffer.from("SKYDIVE-AI-UPDATE-PAYLOAD-V1.1.0-VERIFIED");
+  // Real local HTTP test feed for full check -> download -> integrity -> defer -> install lifecycle
+  const artifactBytes = Buffer.from("SKYDIVE-AI-UPDATE-PAYLOAD-V1.0.1-VERIFIED");
   const artifactSha512 = crypto.createHash("sha512").update(artifactBytes).digest("base64");
   let scenario = "no-update";
 
@@ -166,16 +313,19 @@ async function runTests() {
       }
       if (scenario === "invalid-metadata") {
         res.writeHead(200, { "Content-Type": "text/yaml" });
-        res.end(`version: 1.2.0\nfiles:\n  - url: Skydive-1.2.0.exe\n`); // missing sha512!
+        res.end(`version: 1.0.1\nfiles:\n  - url: Skydive-1.0.1.exe\n`);
         return;
       }
-      if (scenario === "update-available" || scenario === "download-fail" || scenario === "corrupted-download") {
+      if (scenario === "downgrade") {
         res.writeHead(200, { "Content-Type": "text/yaml" });
-        res.end(`version: 1.1.0\nfiles:\n  - url: Skydive-1.1.0.exe\n    sha512: ${artifactSha512}\n`);
+        res.end(`version: 0.9.5\nfiles:\n  - url: Skydive-0.9.5.exe\n    sha512: ${artifactSha512}\n`);
         return;
       }
+      res.writeHead(200, { "Content-Type": "text/yaml" });
+      res.end(`version: 1.0.1\nfiles:\n  - url: Skydive-1.0.1.exe\n    sha512: ${artifactSha512}\n`);
+      return;
     }
-    if (req.url === "/Skydive-1.1.0.exe") {
+    if (req.url === "/Skydive-1.0.1.exe") {
       if (scenario === "download-fail") {
         res.writeHead(500);
         res.end("Internal Server Error");
@@ -183,7 +333,7 @@ async function runTests() {
       }
       if (scenario === "corrupted-download") {
         res.writeHead(200, { "Content-Type": "application/octet-stream" });
-        res.end(Buffer.from("TRUNCATED-CORRUPTED-BYTES"));
+        res.end(Buffer.from("CORRUPTED-BYTES"));
         return;
       }
       res.writeHead(200, { "Content-Type": "application/octet-stream" });
@@ -195,8 +345,8 @@ async function runTests() {
   });
 
   try {
+    fakeAutoUpdater.resetMetrics();
     let busyFlag = false;
-    let backendStoppedForUpdate = false;
 
     const controller = new UpdateController({
       currentVersion: "1.0.0",
@@ -205,40 +355,47 @@ async function runTests() {
       allowLocalTestFeed: true,
       isAgentBusy: async () => busyFlag,
       beforeInstall: async () => {
-        backendStoppedForUpdate = true;
+        fakeAutoUpdater.callOrder.push("beforeInstall");
       },
     });
     controller.init();
 
-    // 3. No update available
-    await test("Scenario: No update available", async () => {
+    // 7. No update available
+    await test("Lifecycle: No update available", async () => {
       scenario = "no-update";
       const st = await controller.checkForUpdates();
       assert.equal(st.phase, "not-available");
       assert.equal(st.availableVersion, null);
     });
 
-    // 4. Invalid metadata rejected safely
-    await test("Scenario: Invalid update metadata (missing SHA-512) rejected safely", async () => {
+    // 8. Metadata missing SHA-512 rejected
+    await test("Lifecycle: Metadata missing SHA-512 rejected safely", async () => {
       scenario = "invalid-metadata";
       const st = await controller.checkForUpdates();
       assert.equal(st.phase, "error");
       assert.match(st.message, /SHA-512/i);
     });
 
-    // 5. Update available + download failure handled cleanly
-    await test("Scenario: Download failure (HTTP 500) handled safely without crash", async () => {
+    // 9. Downgrade rejected
+    await test("Lifecycle: Downgrade release rejected safely", async () => {
+      scenario = "downgrade";
+      const st = await controller.checkForUpdates();
+      assert.equal(st.phase, "error");
+      assert.match(st.message, /downgrade/i);
+    });
+
+    // 10. Download failure handled safely
+    await test("Lifecycle: Download HTTP 500 failure handled safely", async () => {
       scenario = "download-fail";
       const avail = await controller.checkForUpdates();
       assert.equal(avail.phase, "available");
-      assert.equal(avail.availableVersion, "1.1.0");
       const dl = await controller.downloadUpdate();
       assert.equal(dl.phase, "error");
       assert.match(dl.message, /500/);
     });
 
-    // 6. Interrupted / corrupted download fails SHA-512 integrity check
-    await test("Scenario: Corrupted/interrupted download rejected by SHA-512 integrity check", async () => {
+    // 11. Corrupted download rejected by SHA-512
+    await test("Lifecycle: Corrupted download rejected by SHA-512 integrity check", async () => {
       scenario = "corrupted-download";
       const avail = await controller.checkForUpdates();
       assert.equal(avail.phase, "available");
@@ -247,97 +404,102 @@ async function runTests() {
       assert.match(dl.message, /SHA-512|checksum/i);
     });
 
-    // 7. Successful download + deferred install while task is active
-    await test("Scenario: Update available -> verified download -> deferred while active task runs", async () => {
-      scenario = "update-available";
-      const avail = await controller.checkForUpdates();
-      assert.equal(avail.phase, "available");
-      assert.equal(avail.availableVersion, "1.1.0");
+    // 12. Single-flight concurrency for check, download, and install
+    await test("Concurrency: repeated check/download/install calls remain single-flight", async () => {
+      const beforeChecks = fakeAutoUpdater.checkCalls;
+      fakeAutoUpdater.customCheckHandler = async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        const info = { version: "1.0.1", files: [{ url: "Skydive-1.0.1.exe", sha512: artifactSha512 }] };
+        fakeAutoUpdater._lastInfo = info;
+        fakeAutoUpdater.emit("update-available", info);
+        return { updateInfo: info };
+      };
+      await Promise.all([controller.checkForUpdates(), controller.checkForUpdates(), controller.checkForUpdates()]);
+      assert.equal(fakeAutoUpdater.checkCalls - beforeChecks, 1);
+      fakeAutoUpdater.customCheckHandler = null;
 
-      const dl = await controller.downloadUpdate();
-      assert.equal(dl.phase, "downloaded");
-      assert.equal(dl.progressPercent, 100);
+      const beforeDownloads = fakeAutoUpdater.downloadCalls;
+      fakeAutoUpdater.customDownloadHandler = async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        fakeAutoUpdater.emit("update-downloaded", { version: "1.0.1", files: [{ url: "Skydive-1.0.1.exe", sha512: artifactSha512 }] });
+        return ["local-artifact"];
+      };
+      await Promise.all([controller.downloadUpdate(), controller.downloadUpdate(), controller.downloadUpdate()]);
+      assert.equal(fakeAutoUpdater.downloadCalls - beforeDownloads, 1);
+      fakeAutoUpdater.customDownloadHandler = null;
+    });
 
-      // Simulate active autonomous task/goal -> MUST defer, NEVER interrupt!
+    // 13. Active agent task defers installation
+    await test("Safety: active agent task defers installation without stopping backend or restarting", async () => {
       busyFlag = true;
-      const deferred = await controller.installUpdate();
-      assert.equal(deferred.ok, false);
-      assert.equal(deferred.deferred, true);
-      assert.equal(deferred.status.phase, "deferred");
-      assert.equal(backendStoppedForUpdate, false);
-      assert.equal(fakeAutoUpdater.quitAndInstallCalled, false);
+      const res = await controller.installUpdate();
+      assert.equal(res.ok, false);
+      assert.equal(res.deferred, true);
+      assert.equal(res.status.phase, "deferred");
+      assert.deepEqual(fakeAutoUpdater.callOrder, []);
     });
 
-    // 8. Deferred restart proceeds once active task finishes, stops backend cleanly, preserves userData
-    await test("Scenario: Once task finishes, restart-to-install stops backend cleanly and triggers quitAndInstall", async () => {
-      const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "skydive-update-userdata-"));
-      const dbSentinel = path.join(userDataDir, "data", "skydive.db");
-      fs.mkdirSync(path.dirname(dbSentinel), { recursive: true });
-      fs.writeFileSync(dbSentinel, "PERSISTED_SQLITE_SENTINEL");
-
+    // 14. Backend shutdown strictly precedes quitAndInstall, and repeated install calls remain single-flight
+    await test("Safety: backend shutdown completes strictly before quitAndInstall (single-flight)", async () => {
       busyFlag = false;
-      const installRes = await controller.installUpdate();
-      assert.equal(installRes.ok, true);
-      assert.equal(installRes.deferred, false);
-      assert.equal(backendStoppedForUpdate, true);
-      assert.equal(installRes.status.phase, "installing");
-
+      const [r1, r2] = await Promise.all([controller.installUpdate(), controller.installUpdate()]);
+      assert.equal(r1.ok, true);
+      assert.equal(r2.ok, false);
       await new Promise((r) => setTimeout(r, 350));
-      assert.equal(fakeAutoUpdater.quitAndInstallCalled, true);
-      // User data outside install folder remains completely untouched
-      assert.equal(fs.readFileSync(dbSentinel, "utf8"), "PERSISTED_SQLITE_SENTINEL");
-      fs.rmSync(userDataDir, { recursive: true, force: true });
+      assert.deepEqual(fakeAutoUpdater.callOrder, ["beforeInstall", "quitAndInstall"]);
+      assert.equal(fakeAutoUpdater.quitAndInstallCalls, 1);
     });
 
-    // 9. BackendManager missing executable fails cleanly with user-visible error (no infinite loop)
-    await test("Packaging: BackendManager reports clear error when bundled executable is missing", async () => {
-      const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), "skydive-bm-missing-"));
-      const mgr = new BackendManager({
-        isPackaged: true,
-        resourcesPath: path.join(tmpUserData, "missing-resources"),
-        userDataPath: tmpUserData,
-        port: 18769,
-      });
-      const st = await mgr.start();
-      assert.equal(st.phase, "error");
-      assert.match(st.message, /not found/i);
-      fs.rmSync(tmpUserData, { recursive: true, force: true });
+    // 15. Periodic check count never called setFeedURL more than once for Generic
+    await test("Provider invariance: Generic setFeedURL was called exactly once across full lifecycle", async () => {
+      assert.equal(fakeAutoUpdater.setFeedURLCalls.length, 1);
     });
-
-    // 10. BackendManager launches real bundled skydive-backend.exe and terminates cleanly with 0 orphans
-    if (fs.existsSync(backendExePath)) {
-      await test("Packaging: BackendManager spawns real skydive-backend.exe, verifies /health, and shuts down cleanly", async () => {
-        const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), "skydive-bm-live-"));
-        const mgr = new BackendManager({
-          isPackaged: true,
-          resourcesPath: path.dirname(path.dirname(backendExePath)),
-          backendExeOverride: backendExePath,
-          userDataPath: tmpUserData,
-          port: 18767,
-          startupTimeoutMs: 20000,
-        });
-        const st = await mgr.start();
-        assert.equal(st.phase, "ready", `Expected ready, got ${st.phase}: ${st.message}`);
-        assert.ok(st.pid && st.pid > 0);
-        const health = await mgr.checkHealth();
-        assert.equal(health?.ok, true);
-        assert.equal(await mgr.isAgentBusy(), false);
-        assert.equal(fs.existsSync(path.join(tmpUserData, "data", "skydive.db")), true);
-
-        await mgr.stop();
-        // Verify port is closed after stop (no orphan process!)
-        const after = await mgr.checkHealth();
-        assert.equal(after, null);
-        fs.rmSync(tmpUserData, { recursive: true, force: true });
-      });
-    }
 
     controller.dispose();
   } finally {
     feed.server.close();
   }
 
-  console.log(`\nALL ${passed} PACKAGING & AUTO-UPDATE TESTS PASSED.`);
+  // 16. BackendManager missing executable fails cleanly
+  await test("Packaging: BackendManager reports clear error when bundled executable is missing", async () => {
+    const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), "skydive-bm-missing-"));
+    const mgr = new BackendManager({
+      isPackaged: true,
+      resourcesPath: path.join(tmpUserData, "missing-resources"),
+      userDataPath: tmpUserData,
+      port: 18769,
+    });
+    const st = await mgr.start();
+    assert.equal(st.phase, "error");
+    assert.match(st.message, /not found/i);
+    fs.rmSync(tmpUserData, { recursive: true, force: true });
+  });
+
+  // 17. BackendManager spawns real skydive-backend.exe and shuts down cleanly
+  if (fs.existsSync(backendExePath)) {
+    await test("Packaging: BackendManager spawns real skydive-backend.exe, verifies /health, and shuts down cleanly", async () => {
+      const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), "skydive-bm-live-"));
+      const mgr = new BackendManager({
+        isPackaged: true,
+        resourcesPath: path.dirname(path.dirname(backendExePath)),
+        backendExeOverride: backendExePath,
+        userDataPath: tmpUserData,
+        port: 18767,
+        startupTimeoutMs: 20000,
+      });
+      const st = await mgr.start();
+      assert.equal(st.phase, "ready", `Expected ready, got ${st.phase}: ${st.message}`);
+      assert.ok(st.pid && st.pid > 0);
+      assert.equal((await mgr.checkHealth())?.ok, true);
+      assert.equal(await mgr.isAgentBusy(), false);
+      assert.equal(fs.existsSync(path.join(tmpUserData, "data", "skydive.db")), true);
+      await mgr.stop();
+      assert.equal(await mgr.checkHealth(), null);
+      fs.rmSync(tmpUserData, { recursive: true, force: true });
+    });
+  }
+
+  console.log(`\nALL ${passed} UPDATER & LIFECYCLE TESTS PASSED.`);
 }
 
 runTests().catch((err) => {

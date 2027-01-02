@@ -5,13 +5,16 @@ import time
 import uuid
 from typing import Any, Optional
 from .adaptive_planner import AdaptivePlanner
+from .action_verifier import ActionVerificationEngine
 from .agent import AgentCore, EmergencyStop
 from .autonomy_policy import AutonomyPolicy
 from .browser_perception import HybridBrowserPerception
 from .database import Database
 from .goal_engine import GoalEngine, build_progress_checklist
 from .intent_engine import IntentEngine
+from .interaction_contracts import AppContextState, InteractionRequest, VerificationStatus
 from .interaction_engine import InteractionEngine
+from .interaction_router import AdaptiveInteractionRouter
 from .research_engine import ResearchEngine
 from .schemas import (
     ActionType,
@@ -26,12 +29,14 @@ from .schemas import (
     GoalState,
     IntentType,
     ResearchReport,
+    SearchResultItem,
     StrategyType,
     TaskBoundaries,
     TaskStatus,
 )
 from .strategy_selector import StrategySelector
 from .task_memory import TaskMemoryStore
+from .unified_perception import UnifiedPerceptionService
 from .world_state import WorldStateManager
 
 
@@ -57,6 +62,8 @@ class AutonomyOrchestrator:
         task_memory: TaskMemoryStore,
         emergency_stop: EmergencyStop,
         research_engine: Optional[ResearchEngine] = None,
+        unified_perception: Optional[UnifiedPerceptionService] = None,
+        interaction_router: Optional[AdaptiveInteractionRouter] = None,
     ) -> None:
         self.db = db
         self.goal_engine = goal_engine
@@ -71,6 +78,19 @@ class AutonomyOrchestrator:
         self.task_memory = task_memory
         self.emergency_stop = emergency_stop
         self.research_engine = research_engine or ResearchEngine()
+        self.unified_perception = unified_perception or UnifiedPerceptionService(
+            world_state.desktop_intel,
+            agent.registry.vision,
+            browser_perception,
+        )
+        self.interaction_router = interaction_router or AdaptiveInteractionRouter(
+            perception=self.unified_perception,
+            registry=agent.registry,
+            safety=agent.safety,
+            emergency_stop=emergency_stop,
+            browser_adapter=browser_perception.adapter,
+        )
+        self.action_verifier = ActionVerificationEngine(self.unified_perception)
 
         self.active_goal_id: Optional[str] = None
         self._bound_approvals: dict[str, BoundApprovalRequest] = {}
@@ -366,6 +386,29 @@ class AutonomyOrchestrator:
             for u in report.source_urls:
                 self.task_memory.record_verified_url(goal_id, u)
 
+            # Register/update task-scoped browser AppContextState with verified research progress
+            browser_url = report.source_urls[0] if report.source_urls else ""
+            self.task_memory.register_app_context(
+                goal_id,
+                AppContextState(
+                    task_id=goal_id,
+                    app_id="chrome",
+                    app_type="browser",
+                    process_name="chrome.exe",
+                    current_url=browser_url,
+                    ui_context_summary=f"Extracted {len(report.observed_facts)} {platform} result(s) for '{q}'",
+                    observed_at=time.time(),
+                ),
+                task_relationship="primary_target",
+                pending_next_action="write_results_to_notepad" if wants_notepad else "",
+            )
+            if report.observed_facts:
+                self.task_memory.update_app_context(
+                    goal_id,
+                    "chrome",
+                    verified_state=f"Extracted {len(report.observed_facts)} grounded {platform} result(s)",
+                )
+
             if not report.observed_facts:
                 self.goal_engine._transition(goal_id, GoalState.FAILED, "no_grounded_results")
                 self.db.update_goal(
@@ -392,20 +435,47 @@ class AutonomyOrchestrator:
 
         # If pure browser research (no Notepad output requested) -> complete with independent evidence!
         if not wants_notepad:
-            # If user explicitly asked to play/watch/open a video (open_result:true), open top verified video URL safely!
+            # If user explicitly asked to play/watch/open a video (open_result:true), delegate to Phase 4B select_and_open_result()!
             mem_cur = self.task_memory.get(goal_id)
             cur_constraints = (mem_cur.intent.constraints if (mem_cur and mem_cur.intent) else [])
             if "open_result:true" in cur_constraints and report.observed_facts:
-                top_video = next((f for f in report.observed_facts if f.source_url and f.result_type == "video"), report.observed_facts[0])
-                if top_video.source_url:
-                    vid_act = AgentAction(
-                        action_type=ActionType.OPEN_URL,
-                        params={"url": top_video.source_url},
-                        description=f"Open top verified video '{top_video.title}'",
-                        expected_result=f"Video page opens at {top_video.source_url}",
+                candidates = [
+                    SearchResultItem(
+                        position=idx + 1,
+                        title=f.title,
+                        description=f.description,
+                        url=f.source_url,
+                        source_channel=f.source_channel,
+                        result_type=f.result_type,  # type: ignore[arg-type]
+                        evidence_source=f.evidence_source,
+                        confidence=f.confidence,
+                        relevance_score=f.relevance_score,
+                        ranking_explanation=f.ranking_explanation,
                     )
-                    dec_v = self.autonomy_policy.classify_and_evaluate(vid_act, settings)
-                    if dec_v.requires_approval:
+                    for idx, f in enumerate(report.observed_facts)
+                    if f.source_url
+                ]
+                if candidates:
+                    # Reuse Phase 4B selection, URL validation, SafetyEngine, and post-open verification
+                    sel_res = await self.interaction_engine.select_and_open_result(
+                        q,
+                        settings,
+                        obs=self.browser_perception.last_observation,
+                        results=candidates,
+                        platform=platform,
+                        task_id=goal_id,
+                        task_memory=self.task_memory,
+                        router=self.interaction_router,
+                    )
+                    if sel_res.get("status") == "awaiting_approval":
+                        sel_url = str((sel_res.get("selected_result") or {}).get("url", ""))
+                        vid_act = AgentAction(
+                            action_type=ActionType.OPEN_URL,
+                            params={"url": sel_url},
+                            description=f"Navigate to selected {platform} result {sel_url}",
+                            expected_result=f"Video page opens at {sel_url}",
+                        )
+                        dec_v = self.autonomy_policy.classify_and_evaluate(vid_act, settings)
                         self.goal_engine._transition(goal_id, GoalState.WAITING_FOR_APPROVAL, "open_video_approval")
                         self._bound_approvals[goal_id] = self.autonomy_policy.build_bound_approval(
                             task_id=goal_id,
@@ -414,17 +484,30 @@ class AutonomyOrchestrator:
                             action=vid_act,
                             decision=dec_v,
                             target_app="chrome",
-                            target_resource=top_video.source_url,
+                            target_resource=sel_url,
                         )
                         self.db.update_goal(goal_id, stop_reason="awaiting_approval", resumable=True, current_action=vid_act.model_dump())
                         return self.finalize_goal(goal_id)
-                    if self.browser_perception.adapter.is_connected:
-                        await self.browser_perception.adapter.navigate_tab(top_video.source_url)
-                        await asyncio.sleep(0.6)
-                        await self.browser_perception.observe(settings, wait_for_content=True)
-                    else:
-                        self.agent.registry.execute(vid_act)
-                    self.task_memory.record_verified_url(goal_id, top_video.source_url)
+
+                    if sel_res.get("status") == "ambiguous":
+                        self.goal_engine._transition(goal_id, GoalState.PAUSED, "ambiguous_video_selection")
+                        self.db.update_goal(
+                            goal_id,
+                            error=str(sel_res.get("error", "Multiple similarly relevant results found; clarification required.")),
+                            stop_reason="ambiguous_results",
+                            resumable=True,
+                        )
+                        return self.finalize_goal(goal_id)
+
+                    if not sel_res.get("ok") or sel_res.get("verification_status") != VerificationStatus.VERIFIED_SUCCESS.value:
+                        self.goal_engine._transition(goal_id, GoalState.FAILED, "video_open_verification_failed")
+                        self.db.update_goal(
+                            goal_id,
+                            error=str(sel_res.get("error", "Selected video navigation could not be verified.")),
+                            stop_reason="video_verification_failed",
+                            resumable=True,
+                        )
+                        return self.finalize_goal(goal_id)
 
             self.goal_engine._transition(goal_id, GoalState.VERIFYING, "verify_research_complete")
             self.goal_engine._transition(goal_id, GoalState.COMPLETED, "research_verified_complete")
@@ -435,6 +518,23 @@ class AutonomyOrchestrator:
         if self.emergency_stop.is_stopped:
             self.cancel_autonomous_goal(goal_id)
             return self.finalize_goal(goal_id)
+
+        # Transition task-scoped cross-app context from Chrome -> Notepad (marks Chrome stale!)
+        self.task_memory.register_app_context(
+            goal_id,
+            AppContextState(
+                task_id=goal_id,
+                app_id="notepad",
+                app_type="editor",
+                process_name="notepad.exe",
+                ui_context_summary="Target editor for grounded research results",
+                observed_at=time.time(),
+            ),
+            task_relationship="output_target",
+            pending_next_action="write_research_results",
+            set_active=False,
+        )
+        self.task_memory.switch_active_app(goal_id, "notepad", pending_next_action="write_research_results")
 
         notepad_text = self.research_engine.format_for_notepad(report, max_items=count)
         np_plan = {
@@ -520,12 +620,154 @@ class AutonomyOrchestrator:
             progress=build_progress_checklist(predicates),
         )
         if np_open and text_ok:
+            self.task_memory.update_app_context(
+                goal_id,
+                "notepad",
+                verified_state=f"Verified research text written in Notepad ({len(actual_text)} chars)",
+            )
             self.goal_engine._transition(goal_id, GoalState.COMPLETED, "cross_app_verified")
             self.db.update_goal(goal_id, error="", stop_reason="goal_verified_complete", resumable=False)
         else:
+            self.task_memory.update_app_context(
+                goal_id,
+                "notepad",
+                unverified_note="Independent UIA readback did not confirm research text in Notepad",
+            )
             self.goal_engine._transition(goal_id, GoalState.FAILED, "notepad_verification_failed")
             self.db.update_goal(goal_id, error="Independent UIA readback did not confirm research text in Notepad.", stop_reason="verification_failed", resumable=True)
         return self.finalize_goal(goal_id)
+
+    async def switch_app_with_reobservation(
+        self,
+        goal_id: str,
+        target_app_id: str,
+        settings: AppSettings,
+        *,
+        expected_hwnd: int = 0,
+        expected_process: str = "",
+        pending_next_action: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Switch active application context, mark old state stale, re-observe, and validate window/process identity."""
+        if self.emergency_stop.is_stopped:
+            return {"ok": False, "status": "blocked", "error": "Emergency stop is active."}
+
+        switched = self.task_memory.switch_active_app(
+            goal_id,
+            target_app_id,
+            pending_next_action=pending_next_action,
+        )
+        if switched is None:
+            return {
+                "ok": False,
+                "status": "missing_context",
+                "error": f"No registered application context for '{target_app_id}' in task '{goal_id}'.",
+            }
+
+        self.unified_perception.mark_stale()
+        fresh_obs = await self.unified_perception.observe(settings, force_refresh=True)
+
+        # Validate live window/process identity against expected or stored context
+        exp_proc = expected_process or switched.process_name
+        if exp_proc and fresh_obs.process_name and fresh_obs.process_name.lower() != exp_proc.lower():
+            self.task_memory.mark_app_context_stale(goal_id, target_app_id, invalidate_window=True)
+            return {
+                "ok": False,
+                "status": "identity_mismatch",
+                "error": f"Process mismatch after switching to '{target_app_id}': expected '{exp_proc}', observed '{fresh_obs.process_name}'.",
+            }
+        if expected_hwnd and fresh_obs.hwnd and fresh_obs.hwnd != expected_hwnd:
+            self.task_memory.mark_app_context_stale(goal_id, target_app_id, invalidate_window=True)
+            return {
+                "ok": False,
+                "status": "identity_mismatch",
+                "error": f"HWND mismatch after switching to '{target_app_id}': expected {expected_hwnd}, observed {fresh_obs.hwnd}.",
+            }
+
+        updated = self.task_memory.update_app_context(goal_id, target_app_id, observation=fresh_obs)
+        return {
+            "ok": True,
+            "status": "switched",
+            "context": updated.model_dump() if updated else None,
+            "observation_id": fresh_obs.observation_id,
+        }
+
+    async def execute_cross_app_action(
+        self,
+        goal_id: str,
+        action: AgentAction,
+        settings: AppSettings,
+        *,
+        target_app: str = "",
+        expected_hwnd: int = 0,
+        max_recovery_attempts: int = 1,
+        verify_timeout_sec: float = 0.5,
+        check_live_hwnd: bool = True,
+    ) -> dict[str, Any]:
+        """Run Observe -> Decide -> Act -> Verify -> Update Context with duplicate-action prevention and bounded recovery."""
+        if self.emergency_stop.is_stopped:
+            return {"ok": False, "status": "denied", "error": "Emergency stop is active."}
+
+        # Duplicate-action prevention: skip already-verified OPEN_URL for this task
+        if action.action_type == ActionType.OPEN_URL:
+            req_url = str(action.params.get("url", "")).strip()
+            if req_url and self.task_memory.has_verified_url(goal_id, req_url):
+                return {
+                    "ok": True,
+                    "status": "skipped_already_verified",
+                    "duplicate_prevented": True,
+                    "url": req_url,
+                }
+
+        # Require fresh observation before acting (never act on stale context)
+        fresh_obs = await self.unified_perception.observe(settings, force_refresh=True)
+        app_key = (target_app or fresh_obs.app_id or "desktop").strip().lower()
+
+        if self.task_memory.get_app_context(goal_id, app_key, check_freshness=False) is None:
+            self.task_memory.register_app_context(goal_id, fresh_obs, set_active=True)
+        else:
+            self.task_memory.update_app_context(goal_id, app_key, observation=fresh_obs)
+
+        req = InteractionRequest(
+            task_id=goal_id,
+            action=action,
+            settings=settings,
+            observation=fresh_obs,
+            expected_hwnd=expected_hwnd,
+        )
+        res = await self.interaction_router.route_execute_and_verify(
+            req,
+            verifier=self.action_verifier,
+            max_recovery_attempts=max_recovery_attempts,
+            verify_timeout_sec=verify_timeout_sec,
+            check_live_hwnd=check_live_hwnd,
+        )
+
+        ver_status = res.verification.status if res.verification else VerificationStatus.UNCERTAIN
+        if res.ok and ver_status == VerificationStatus.VERIFIED_SUCCESS:
+            self.task_memory.update_app_context(
+                goal_id,
+                app_key,
+                verified_state=f"Verified {action.action_type.value}: {res.verification.reason if res.verification else ''}",
+            )
+            if action.action_type == ActionType.OPEN_URL and action.params.get("url"):
+                self.task_memory.record_verified_url(goal_id, str(action.params["url"]))
+        else:
+            self.task_memory.update_app_context(
+                goal_id,
+                app_key,
+                unverified_note=f"{action.action_type.value} -> {res.status} ({ver_status.value})",
+            )
+
+        return {
+            "ok": res.ok,
+            "status": res.status,
+            "verification_status": ver_status.value,
+            "backend_used": res.backend_used.value if res.backend_used else None,
+            "recovery_attempts": res.recovery_attempts,
+            "non_idempotent_guarded": res.non_idempotent_guarded,
+            "requires_approval": res.requires_approval,
+            "error": res.error,
+        }
 
     def handle_environment_change(self, goal_id: str, expected_app: str = "") -> dict[str, Any]:
         """Detect manual desktop/window takeover without fighting the user for focus."""
@@ -536,6 +778,7 @@ class AutonomyOrchestrator:
         fg_title = (snap.active_window.title if snap.active_window else "").lower()
         user_took_over = bool(exp and exp not in fg and exp not in fg_title)
         if user_took_over:
+            self.task_memory.mark_app_context_stale(goal_id)
             self.task_memory.add_replan_note(
                 goal_id,
                 f"Detected user desktop switch to '{snap.foreground_app}' (expected '{exp}'); pausing focus changes.",

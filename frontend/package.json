@@ -1,6 +1,6 @@
 {
   "name": "skydive-ai-desktop",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "Skydive AI — Windows Desktop AI Agent",
   "main": "dist-electron/main.js",
   "scripts": {
@@ -50,8 +50,10 @@
     ],
     "publish": [
       {
-        "provider": "generic",
-        "url": "https://updates.skydiveai.example/win"
+        "provider": "github",
+        "owner": "Imnoobatcheating",
+        "repo": "Skydive-AI",
+        "releaseType": "release"
       }
     ],
     "win": {
@@ -67,6 +69,7 @@
       ]
     },
     "nsis": {
+      "artifactName": "Skydive-AI-Setup-${version}.${ext}",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,

@@ -33,13 +33,11 @@ ALLOWED_URL_SCHEMES = {"http", "https"}
 
 
 def normalize_allowed_app(app_name: Any) -> str | None:
-    """Normalize a safe application alias to its canonical allowlisted key. Rejects paths and unknown apps."""
-    if not isinstance(app_name, str):
-        return None
-    cleaned = app_name.strip().lower()
-    if not cleaned or "/" in cleaned or "\\" in cleaned or ":" in cleaned:
-        return None
-    return APP_ALIASES.get(cleaned)
+    """Resolve an application name/alias via the dynamic AppDiscoveryRegistry. Rejects paths, blocked tools, and unknown apps."""
+    from .app_discovery import get_app_registry
+
+    res = get_app_registry().resolve(app_name)
+    return res.app.app_id if res.ok and res.app is not None else None
 
 
 def validate_safe_url(url: Any) -> tuple[bool, str]:
@@ -172,13 +170,22 @@ class DesktopController:
         return None
 
     def open_app(self, app_name: str) -> dict[str, Any]:
-        canonical = normalize_allowed_app(app_name)
-        if not canonical:
+        from .app_discovery import get_app_registry
+
+        registry = get_app_registry()
+        res = registry.resolve(app_name)
+        if not res.ok or res.app is None:
             return {
                 "ok": False,
                 "stage": "execution",
-                "error": f"Application '{app_name}' is not in the safe allowlist (calc, calculator, chrome, mspaint, notepad, paint).",
+                "ambiguous": res.status == "ambiguous",
+                "candidates": [c.display_name for c in res.candidates] if res.status == "ambiguous" else [],
+                "error": res.error or f"Unsupported application '{app_name}'.",
             }
+
+        app = res.app
+        canonical = app.app_id
+
         if canonical == "chrome":
             existing = self.is_chrome_running()
             if existing:
@@ -186,6 +193,7 @@ class DesktopController:
                 return {
                     "ok": True,
                     "app": "chrome",
+                    "display_name": app.display_name,
                     "exe": "chrome.exe",
                     "already_running": True,
                     "focused": bool(foc.get("ok")),
@@ -201,15 +209,51 @@ class DesktopController:
             try:
                 proc = subprocess.Popen([chrome_exe])
                 time.sleep(1.0)
-                return {"ok": True, "app": "chrome", "exe": chrome_exe, "pid": proc.pid, "already_running": False}
+                return {
+                    "ok": True,
+                    "app": "chrome",
+                    "display_name": app.display_name,
+                    "exe": chrome_exe,
+                    "pid": proc.pid,
+                    "already_running": False,
+                }
             except Exception as exc:
                 return {"ok": False, "stage": "execution", "error": str(exc)}
 
-        exe = ALLOWED_APPS[canonical]
+        # Re-verify target immediately before launch (catches post-plan uninstall or broken shortcut)
+        ok_verify, verify_err = registry.verify_before_launch(app)
+        if not ok_verify:
+            registry.refresh()
+            retry = registry.resolve(app_name, allow_refresh=False)
+            if retry.ok and retry.app is not None:
+                ok_verify, verify_err = registry.verify_before_launch(retry.app)
+                if ok_verify:
+                    app = retry.app
+                    canonical = app.app_id
+        if not ok_verify:
+            return {
+                "ok": False,
+                "stage": "execution",
+                "error": verify_err or f"Application '{app.display_name}' is no longer installed or launchable.",
+            }
+
         try:
-            proc = subprocess.Popen([exe])
+            if app.launch_kind == "uwp":
+                cmd = ["explorer.exe", f"shell:AppsFolder\\{app.target}"]
+                proc = subprocess.Popen(cmd, shell=False)
+            else:
+                cmd = [app.target, *app.args]
+                cwd = app.working_dir if (app.working_dir and Path(app.working_dir).is_dir()) else None
+                proc = subprocess.Popen(cmd, shell=False, cwd=cwd)
             time.sleep(0.8)
-            return {"ok": True, "app": canonical, "exe": exe, "pid": proc.pid}
+            return {
+                "ok": True,
+                "app": canonical,
+                "display_name": app.display_name,
+                "exe": app.target,
+                "source": app.source,
+                "pid": proc.pid,
+            }
         except Exception as exc:
             return {"ok": False, "stage": "execution", "error": str(exc)}
 

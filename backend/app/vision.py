@@ -270,7 +270,33 @@ class VisionEngine:
         w, h = self.last_size if self.last_size != (0, 0) else (1920, 1080)
         return (max(0, min(w - 1, int(_clamp01(norm_x) * w))), max(0, min(h - 1, int(_clamp01(norm_y) * h))))
 
+    def _read_uia_is_password(self, ctrl: Any) -> Optional[bool]:
+        """Read native Windows UI Automation IsPassword property when available; returns None if unavailable."""
+        try:
+            raw = getattr(ctrl, "IsPassword", None)
+            if isinstance(raw, bool):
+                return raw
+            if callable(raw):
+                val = raw()
+                if isinstance(val, bool):
+                    return val
+        except Exception:
+            pass
+        try:
+            get_prop = getattr(ctrl, "GetPropertyValue", None)
+            if callable(get_prop):
+                # UIA_IsPasswordPropertyId = 30019
+                val = get_prop(30019)
+                if isinstance(val, bool):
+                    return val
+        except Exception:
+            pass
+        return None
+
     def _read_control_text(self, ctrl: Any, max_chars: int = 4000) -> str:
+        # Defense-in-depth: never read text/value from a native UIA password control
+        if self._read_uia_is_password(ctrl) is True:
+            return ""
         try:
             tp = ctrl.GetTextPattern()
             if tp:
@@ -317,9 +343,23 @@ class VisionEngine:
                 if root:
                     idx = 0
 
-                    def _append_ctrl(node: Any, ct_raw: str, ctype: str, name: str, val: str, visible: bool, enabled: bool, left: int, top: int, w: int, h: int) -> None:
+                    def _append_ctrl(
+                        node: Any,
+                        ct_raw: str,
+                        ctype: str,
+                        name: str,
+                        val: str,
+                        visible: bool,
+                        enabled: bool,
+                        left: int,
+                        top: int,
+                        w: int,
+                        h: int,
+                        is_password: Optional[bool] = None,
+                    ) -> None:
                         nonlocal idx
                         idx += 1
+                        safe_val = "" if is_password is True else (val[:500] if val else "")
                         found.append(
                             UIElement(
                                 id=f"{obs_id}:uia:{idx}" if obs_id else f"uia:{idx}",
@@ -330,11 +370,12 @@ class VisionEngine:
                                 element_type=ctype.lower(),
                                 control_type=ctype,
                                 description=f"UIA {ct_raw}",
-                                value=val[:500] if val else "",
+                                value=safe_val,
                                 source="uia",
                                 confidence=0.95,
                                 visible=visible,
                                 enabled=enabled,
+                                is_password=is_password,
                                 x=left,
                                 y=top,
                                 width=w,
@@ -362,11 +403,13 @@ class VisionEngine:
                         visible = not bool(getattr(node, "IsOffscreen", False)) and w >= 4 and h >= 4
                         enabled = bool(getattr(node, "IsEnabled", True))
 
+                        is_password = self._read_uia_is_password(node)
+
                         if ct_raw == "MenuControl" and visible:
                             menus_open.append(name or "Menu")
 
                         val = ""
-                        if ct_raw in ("DocumentControl", "EditControl"):
+                        if ct_raw in ("DocumentControl", "EditControl") and is_password is not True:
                             val = self._read_control_text(node)
                             if ct_raw == "EditControl" and val and ("." in val or "://" in val or "localhost" in val):
                                 if not self._last_browser_url:
@@ -377,7 +420,9 @@ class VisionEngine:
                                 focused_text = val
 
                         if ctype and visible and (name or ctype in ("Document", "Edit", "Menu", "MenuBar")):
-                            _append_ctrl(node, ct_raw, ctype, name, val, visible, enabled, left, top, w, h)
+                            _append_ctrl(
+                                node, ct_raw, ctype, name, val, visible, enabled, left, top, w, h, is_password=is_password
+                            )
 
                         try:
                             children = node.GetChildren()

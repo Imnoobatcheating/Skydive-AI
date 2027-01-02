@@ -38,7 +38,7 @@ async def test_planner_always_uses_qwen_even_when_screenshot_attached(tmp_path):
     mock_client = AsyncMock()
     mock_client.__aenter__.return_value.post.side_effect = fake_post
 
-    with patch("httpx.AsyncClient", return_value=mock_client):
+    with patch("httpx.AsyncClient", return_value=mock_client), patch("app.scheduler.get_free_ram_gb", return_value=4.0):
         # Even with image_base64 attached, vision analyzes image separately with moondream,
         # and planner ALWAYS calls qwen2.5:1.5b with NO images attached!
         plan = await ag.create_plan("Open Chrome", image_base64="AAAA")
@@ -75,7 +75,7 @@ async def test_uia_first_planning_without_screenshot_never_invokes_moondream_or_
     mock_client = AsyncMock()
     mock_client.__aenter__.return_value.post.side_effect = fake_post
 
-    with patch("httpx.AsyncClient", return_value=mock_client):
+    with patch("httpx.AsyncClient", return_value=mock_client), patch("app.scheduler.get_free_ram_gb", return_value=4.0):
         await ag.create_plan("Open Chrome and go to example.com", image_base64=None)
         assert called_models == ["qwen2.5:1.5b"]
         assert "moondream" not in called_models

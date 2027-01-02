@@ -2,6 +2,7 @@ from __future__ import annotations
 import time
 from typing import Any, Optional
 from .action_registry import ActionRegistry
+from .app_discovery import get_app_registry
 from .controller import ALLOWED_APPS, normalize_allowed_app, urls_equivalent
 from .providers import AIProviderManager, extract_json_object
 from .schemas import (
@@ -136,9 +137,10 @@ class AdaptivePlanner:
             return False
 
     def inspect_capabilities(self, snap: WorldStateSnapshot) -> dict[str, Any]:
-        """Inspect actual runtime capabilities before planning (never assumes unsupported apps or CDP)."""
+        """Inspect actual runtime capabilities before planning (uses dynamic app discovery; never assumes CDP)."""
+        discovered_ids = sorted({a.app_id for a in get_app_registry().list_apps()} | set(ALLOWED_APPS.keys()))
         return {
-            "supported_apps": sorted(ALLOWED_APPS.keys()),
+            "supported_apps": discovered_ids,
             "browser_running": snap.browser.running,
             "cdp_connected": bool(self.browser_adapter is not None and getattr(self.browser_adapter, "is_connected", False)),
             "uia_available": "uia" in snap.perception_sources or snap.uia_controls_count > 0,
@@ -471,7 +473,7 @@ class AdaptivePlanner:
             )
         prompt = (
             "Repair the following invalid plan stages into a compact JSON object "
-            '{"stages": [{"stage_id": "s1", "description": "...", "target_application": "chrome|notepad|calc|mspaint|", '
+            '{"stages": [{"stage_id": "s1", "description": "...", "target_application": "<discovered_app_id or empty>", '
             '"action_type": "open_app|open_url|click_element|type_text|wait|finish", "action_params": {}, '
             '"dependencies": [], "expected_result": "..."}]}.\n'
             f"Objective: {plan.objective}\n"

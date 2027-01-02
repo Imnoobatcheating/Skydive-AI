@@ -127,7 +127,7 @@ def sync_settings_from_db() -> AppSettings:
             providers.update_settings(current_settings, config_source="sqlite")
     return current_settings
 
-app = FastAPI(title="Skydive AI Backend", version="1.0.0")
+app = FastAPI(title="Skydive AI Backend", version="1.0.2")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "app://.", "null"],
